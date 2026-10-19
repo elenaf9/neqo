@@ -258,6 +258,11 @@ impl super::Handler for Handler {
     fn take_token(&mut self) -> Option<ResumptionToken> {
         self.token.take()
     }
+
+    fn repeat(&mut self, client: &mut Http3Client) -> Res<()> {
+        self.url_handler.repeat(client);
+        Ok(())
+    }
 }
 
 trait StreamHandler {
@@ -279,14 +284,14 @@ impl StreamHandler for DownloadStreamHandler {
     fn process_data_readable(&mut self, stream_id: StreamId, fin: bool, data: &[u8]) -> Res<()> {
         if let Some(out_file) = &mut self.out_file {
             out_file.write_all(data)?;
-        } else if log::log_enabled!(log::Level::Debug) {
-            if !self.output_read_data {
-                qdebug!("READ[{stream_id}]: {} bytes", data.len());
-            } else if let Ok(txt) = std::str::from_utf8(data) {
-                qdebug!("READ[{stream_id}]: {txt}");
-            } else {
-                qdebug!("READ[{stream_id}]: 0x{}", Hex::new(data));
+        } else if self.output_read_data {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(data)?;
+            if fin {
+                stdout.flush()?;
             }
+        } else if log::log_enabled!(log::Level::Debug) {
+            qdebug!("READ[{stream_id}]: {} bytes", data.len());
         }
 
         if fin {
@@ -430,7 +435,16 @@ impl UrlHandler {
     }
 
     fn done(&self) -> bool {
-        self.stream_handlers.is_empty() && self.url_queue.is_empty()
+        self.args.repeat_interval.is_none()
+            && self.stream_handlers.is_empty()
+            && self.url_queue.is_empty()
+    }
+
+    fn repeat(&mut self, client: &mut Http3Client) {
+        if self.stream_handlers.is_empty() && self.url_queue.is_empty() {
+            self.url_queue.extend(self.args.urls.iter().cloned());
+            self.process_urls(client);
+        }
     }
 
     fn on_stream_fin(&mut self, client: &mut Http3Client, stream_id: StreamId) {

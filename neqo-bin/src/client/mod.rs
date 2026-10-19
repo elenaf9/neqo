@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     process::exit,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use clap::Parser;
@@ -28,10 +28,7 @@ impl std::str::FromStr for EchConfig {
         hex::decode(s).map(EchConfig)
     }
 }
-use futures::{
-    FutureExt as _, TryFutureExt as _,
-    future::{Either, select},
-};
+use futures::future::pending;
 use http::Uri as Url;
 use neqo_common::{Datagram, Role, qdebug, qerror, qinfo, qlog::Qlog};
 use neqo_http3::Header;
@@ -159,6 +156,10 @@ pub struct Args {
     #[arg(name = "cid-length", short = 'l', long, default_value = "0",
           value_parser = clap::value_parser!(u8).range(..=20))]
     cid_len: u8,
+
+    #[arg(name = "repeat-interval", long)]
+    /// Repeat HTTP/3 requests at this interval in seconds.
+    repeat_interval: Option<u64>,
 }
 
 impl Args {
@@ -206,6 +207,7 @@ impl Args {
             test: None,
             upload_size,
             cid_len: 0,
+            repeat_interval: None,
         }
     }
 
@@ -350,19 +352,7 @@ fn get_output_file(
 enum Ready {
     Socket,
     Timeout,
-}
-
-// Wait for the socket to be readable or the timeout to fire.
-async fn ready(
-    socket: &crate::udp::Socket,
-    mut timeout: Option<&mut Pin<Box<Sleep>>>,
-) -> Result<Ready, io::Error> {
-    let socket_ready = Box::pin(socket.readable()).map_ok(|()| Ready::Socket);
-    let timeout_ready = timeout
-        .as_mut()
-        .map_or_else(|| Either::Right(futures::future::pending()), Either::Left)
-        .map(|()| Ok(Ready::Timeout));
-    select(socket_ready, timeout_ready).await.factor_first().0
+    Repeat,
 }
 
 /// Handles a given task on the provided [`Client`].
@@ -371,6 +361,10 @@ trait Handler {
 
     fn handle(&mut self, client: &mut Self::Client) -> Res<bool>;
     fn take_token(&mut self) -> Option<ResumptionToken>;
+
+    fn repeat(&mut self, _client: &mut Self::Client) -> Res<()> {
+        Ok(())
+    }
 }
 
 enum CloseState {
@@ -401,6 +395,7 @@ struct Runner<'a, H: Handler> {
     client: H::Client,
     handler: H,
     timeout: Option<Pin<Box<Sleep>>>,
+    repeat: Option<Pin<Box<Sleep>>>,
     args: &'a Args,
     recv_buf: RecvBuf,
 }
@@ -412,12 +407,17 @@ impl<'a, H: Handler> Runner<'a, H> {
         handler: H,
         args: &'a Args,
     ) -> Self {
+        let repeat = args.repeat_interval.map(|i| {
+            let d = Duration::from_secs(i);
+            Box::pin(tokio::time::sleep(d))
+        });
         Self {
             socket,
             client,
             handler,
             args,
             timeout: None,
+            repeat,
             recv_buf: RecvBuf::default(),
         }
     }
@@ -453,15 +453,42 @@ impl<'a, H: Handler> Runner<'a, H> {
                 (true, CloseState::Closed) => break,
             }
 
-            match ready(self.socket, self.timeout.as_mut()).await? {
+            match self.ready().await? {
                 Ready::Socket => self.process_multiple_input().await?,
                 Ready::Timeout => {
                     self.timeout = None;
+                }
+                Ready::Repeat => {
+                    self.handler.repeat(&mut self.client)?;
+                    self.repeat = self.args.repeat_interval.map(|i| {
+                        let d = Duration::from_secs(i);
+                        Box::pin(tokio::time::sleep(d))
+                    });
                 }
             }
         }
 
         Ok(())
+    }
+
+    async fn ready(&mut self) -> Result<Ready, io::Error> {
+        tokio::select! {
+            result = self.socket.readable() => result.map(|()| Ready::Socket),
+            () = async {
+                if let Some(timeout) = &mut self.timeout {
+                    timeout.as_mut().await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => Ok(Ready::Timeout),
+            () = async {
+                if let Some(repeat) = &mut self.repeat {
+                    repeat.as_mut().await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => Ok(Ready::Repeat),
+        }
     }
 
     async fn process_output(&mut self) -> Result<(), io::Error> {
@@ -621,7 +648,7 @@ pub async fn client(mut args: Args) -> Res<()> {
                     std::fs::read(path)?,
                     // Expiry is a client-side hint only; the TLS ticket itself
                     // carries its own lifetime enforced by the server.
-                    now() + std::time::Duration::from_secs(86400),
+                    now() + Duration::from_secs(86400),
                 ))
             })
             .transpose()?;

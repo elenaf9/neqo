@@ -24,7 +24,7 @@ impl RequestTarget for &Url {
     }
 
     fn path(&self) -> &str {
-        Url::path(self)
+        Url::path_and_query(self).map_or("/", |pq| pq.as_str())
     }
 }
 
