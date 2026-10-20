@@ -160,6 +160,9 @@ pub struct Args {
     #[arg(name = "repeat-interval", long)]
     /// Repeat HTTP/3 requests at this interval in seconds.
     repeat_interval: Option<u64>,
+
+    #[arg(name = "migrate", long)]
+    migrate_socket: bool,
 }
 
 impl Args {
@@ -208,6 +211,7 @@ impl Args {
             upload_size,
             cid_len: 0,
             repeat_interval: None,
+            migrate_socket: false,
         }
     }
 
@@ -459,6 +463,11 @@ impl<'a, H: Handler> Runner<'a, H> {
                     self.timeout = None;
                 }
                 Ready::Repeat => {
+                    if self.args.migrate_socket {
+                        let new_addr = local_addr_for(&self.socket.local_addr(), 0);
+                        *self.socket = crate::udp::Socket::bind(new_addr)?;
+                        qinfo!("New Address {:?}", self.socket.local_addr());
+                    }
                     self.handler.repeat(&mut self.client)?;
                     self.repeat = self.args.repeat_interval.map(|i| {
                         let d = Duration::from_secs(i);
