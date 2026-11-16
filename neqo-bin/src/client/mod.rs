@@ -162,7 +162,8 @@ pub struct Args {
     repeat_interval: Option<u64>,
 
     #[arg(name = "migrate", long)]
-    migrate_socket: bool,
+    /// Repeat connection port at this interval in seconds.
+    socket_migration_interval: Option<u64>,
 }
 
 impl Args {
@@ -211,7 +212,7 @@ impl Args {
             upload_size,
             cid_len: 0,
             repeat_interval: None,
-            migrate_socket: false,
+            socket_migration_interval: None,
         }
     }
 
@@ -357,6 +358,7 @@ enum Ready {
     Socket,
     Timeout,
     Repeat,
+    Migrate,
 }
 
 /// Handles a given task on the provided [`Client`].
@@ -400,6 +402,7 @@ struct Runner<'a, H: Handler> {
     handler: H,
     timeout: Option<Pin<Box<Sleep>>>,
     repeat: Option<Pin<Box<Sleep>>>,
+    migrate: Option<Pin<Box<Sleep>>>,
     args: &'a Args,
     recv_buf: RecvBuf,
 }
@@ -415,6 +418,10 @@ impl<'a, H: Handler> Runner<'a, H> {
             let d = Duration::from_secs(i);
             Box::pin(tokio::time::sleep(d))
         });
+        let migrate = args.socket_migration_interval.map(|i| {
+            let d = Duration::from_secs(i);
+            Box::pin(tokio::time::sleep(d))
+        });
         Self {
             socket,
             client,
@@ -422,6 +429,7 @@ impl<'a, H: Handler> Runner<'a, H> {
             args,
             timeout: None,
             repeat,
+            migrate,
             recv_buf: RecvBuf::default(),
         }
     }
@@ -462,12 +470,16 @@ impl<'a, H: Handler> Runner<'a, H> {
                 Ready::Timeout => {
                     self.timeout = None;
                 }
+                Ready::Migrate => {
+                    let new_addr = local_addr_for(&self.socket.local_addr(), 0);
+                    *self.socket = crate::udp::Socket::bind(new_addr)?;
+                    qinfo!("New Address {:?}", self.socket.local_addr());
+                    self.migrate = self.args.socket_migration_interval.map(|i| {
+                        let d = Duration::from_secs(i);
+                        Box::pin(tokio::time::sleep(d))
+                    });
+                }
                 Ready::Repeat => {
-                    if self.args.migrate_socket {
-                        let new_addr = local_addr_for(&self.socket.local_addr(), 0);
-                        *self.socket = crate::udp::Socket::bind(new_addr)?;
-                        qinfo!("New Address {:?}", self.socket.local_addr());
-                    }
                     self.handler.repeat(&mut self.client)?;
                     self.repeat = self.args.repeat_interval.map(|i| {
                         let d = Duration::from_secs(i);
@@ -497,6 +509,13 @@ impl<'a, H: Handler> Runner<'a, H> {
                     pending::<()>().await;
                 }
             } => Ok(Ready::Repeat),
+            () = async {
+                if let Some(migrate) = &mut self.migrate {
+                    migrate.as_mut().await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => Ok(Ready::Migrate),
         }
     }
 

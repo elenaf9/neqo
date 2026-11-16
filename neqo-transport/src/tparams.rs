@@ -400,6 +400,7 @@ pub struct TransportParameters {
 impl TransportParameters {
     /// Set a value.
     pub fn set(&mut self, k: TransportParameterId, v: TransportParameter) {
+        qinfo!("[tps] set {k} {v:?}");
         self.params[k] = Some(v);
     }
 

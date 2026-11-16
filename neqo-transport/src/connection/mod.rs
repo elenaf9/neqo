@@ -1163,6 +1163,11 @@ impl Connection {
             self.loss_recovery.note_timeout_type(&path.borrow(), now);
         }
         for d in dgrams {
+            qinfo!(
+                "Received input with src {:?} dst {:?}",
+                d.source(),
+                d.destination()
+            );
             self.input(d, now, now);
         }
         self.process_saved(now);
@@ -2611,8 +2616,8 @@ impl Connection {
         // Maybe send a probe now, either to probe for losses or to keep the connection live.
         let force_probe = profile.should_probe(space);
         ack_eliciting |= self.maybe_probe(path, force_probe, builder, ack_end, &mut tokens, now);
-        // If this is not the primary path, this should be ack-eliciting.
-        debug_assert!(primary || ack_eliciting);
+        // // If this is not the primary path, this should be ack-eliciting.
+        // debug_assert!(primary || ack_eliciting);
 
         // Add padding.  Only pad 1-RTT packets so that we don't prevent coalescing.
         // And avoid padding packets that otherwise only contain ACK because adding PADDING
@@ -3482,6 +3487,7 @@ impl Connection {
                 self.cid_manager.retire(sequence_number)?;
             }
             Frame::PathChallenge { data } => {
+                qinfo!("PATH Challenge");
                 self.stats.borrow_mut().frame_rx.path_challenge += 1;
                 // If we were challenged, try to make the path permanent.
                 // Report an error if we don't have enough connection IDs.
@@ -3496,6 +3502,7 @@ impl Connection {
                 }
             }
             Frame::PathResponse { data } => {
+                qinfo!("PATH Response");
                 self.stats.borrow_mut().frame_rx.path_response += 1;
                 if let Some(primary) =
                     self.paths

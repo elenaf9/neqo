@@ -101,8 +101,11 @@ impl RecvStreams {
     }
 
     #[must_use]
+    #[expect(clippy::unused_self, reason = "test")]
+    #[expect(clippy::missing_const_for_fn, reason = "test")]
     pub fn need_keep_alive(&self) -> bool {
-        self.keep_alive.strong_count() > 0
+        true
+        // self.keep_alive.strong_count() > 0
     }
 
     pub fn clear(&mut self) {
